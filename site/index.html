@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>benilla - Valley of Trials</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+    }
+    #bevy-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      outline: none;
+    }
+    #status {
+      position: fixed;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      max-width: 85vw;
+      padding: 14px 20px;
+      border-radius: 6px;
+      background: rgba(0, 0, 0, 0.78);
+      color: #ffd100;
+      font: 16px/1.4 system-ui, sans-serif;
+      text-align: center;
+      pointer-events: none;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="bevy-canvas" tabindex="0"></canvas>
+  <div id="status">Loading benilla…</div>
+  <script src="./local-state.js"></script>
+  <script src="./coi-serviceworker.js"></script>
+  <script type="module">
+    import init, { start_benilla } from './benilla_web.js';
+
+    const status = document.getElementById('status');
+    const params = new URLSearchParams(location.search);
+    const versions = window.__benillaVersions || {};
+
+    function versioned(url) {
+      if (!url) return url;
+      let parsed;
+      try {
+        parsed = new URL(url, location.href);
+      } catch (e) {
+        return url;
+      }
+      if (parsed.origin !== location.origin || parsed.search) return url;
+      const token = versions[parsed.pathname];
+      if (!token) return url;
+      const hashIndex = url.indexOf('#');
+      const base = hashIndex === -1 ? url : url.slice(0, hashIndex);
+      const hash = hashIndex === -1 ? '' : url.slice(hashIndex);
+      return `${base}?v=${encodeURIComponent(token)}${hash}`;
+    }
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = versioned(src);
+        script.async = false;
+        script.onload = () => resolve();
+        script.onerror = () => reject(new Error(`failed to load ${src}`));
+        document.head.appendChild(script);
+      });
+    }
+
+    async function boot() {
+      try {
+        if (!navigator.gpu) {
+          throw new Error('This browser has no WebGPU. Use a current Chrome, Edge, or Safari with WebGPU enabled.');
+        }
+        if (!crossOriginIsolated) {
+          if (!window.benillaCoi || typeof window.benillaCoi.ready !== 'function') {
+            throw new Error('This page needs cross-origin isolation for SharedArrayBuffer, and the isolation worker script did not load.');
+          }
+          status.textContent = 'Preparing browser isolation…';
+          const ready = await window.benillaCoi.ready();
+          if (!ready || !crossOriginIsolated) {
+            throw new Error(
+              (window.benillaCoi && window.benillaCoi.error) ||
+                'This page needs cross-origin isolation for SharedArrayBuffer. Serve it with COOP/COEP headers or allow the isolation worker to register.',
+            );
+          }
+        }
+
+        const adapterPromise = navigator.gpu.requestAdapter().then((adapter) => {
+          if (!adapter) {
+            throw new Error('WebGPU is present but no GPU adapter is available.');
+          }
+          return adapter;
+        });
+
+        status.textContent = 'Loading engine…';
+        await loadScript('./vmangos/mangosd.js');
+        await loadScript('./audio-bridge.js');
+        await loadScript('./vmangos-bridge.js');
+
+        const packUrl = versioned(params.get('pack') || './data/patch.MPQ?v=0.1.1');
+
+        status.textContent = 'Starting the Valley of Trials server…';
+        // Overlap the server wasm boot, client wasm compile, and patch download;
+        // start_benilla still waits for all three below.
+        const initPromise = init({ module_or_path: versioned('./benilla_web_bg.wasm') });
+        const packPromise = (async () => {
+          const response = await fetch(packUrl);
+          if (!response.ok) {
+            throw new Error(`fetch ${packUrl}: HTTP ${response.status}`);
+          }
+          return new Uint8Array(await response.arrayBuffer());
+        })();
+        status.textContent = 'Loading benilla…';
+        const [, , , pack] = await Promise.all([
+          adapterPromise,
+          window.votServer.ready,
+          initPromise,
+          packPromise,
+        ]);
+        status.textContent = 'Starting…';
+        await start_benilla(pack);
+        status.style.display = 'none';
+        document.getElementById('bevy-canvas').focus();
+      } catch (error) {
+        console.error(error);
+        status.textContent = `Error: ${error && error.message ? error.message : error}`;
+      }
+    }
+
+    boot();
+  </script>
+</body>
+</html>
